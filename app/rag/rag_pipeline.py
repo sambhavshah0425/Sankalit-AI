@@ -287,8 +287,8 @@ def answer_query(
                     "think": False,
                     "keep_alive": "24h",
                     "options": {
-                        "num_ctx": 1536,
-                        "num_predict": 300,
+                        "num_ctx": 2048,
+                        "num_predict": 400,
                         "temperature": 0.1,
                         "num_thread": 4
                     }
@@ -466,8 +466,8 @@ async def answer_query_async(
                     "think": False,
                     "keep_alive": "24h",
                     "options": {
-                        "num_ctx": 1536,
-                        "num_predict": 300,
+                        "num_ctx": 2048,
+                        "num_predict": 400,
                         "temperature": 0.1,
                         "num_thread": 4
                     }
@@ -657,8 +657,8 @@ async def answer_query_stream_async(
                     "think": False,
                     "keep_alive": "24h",
                     "options": {
-                        "num_ctx": 1536,
-                        "num_predict": 300,
+                        "num_ctx": 2048,
+                        "num_predict": 400,
                         "temperature": 0.1,
                         "num_thread": 4
                     }

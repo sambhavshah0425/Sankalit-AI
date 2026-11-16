@@ -1,8 +1,11 @@
+import logging
 import os
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger("sankalit.main")
 
 import httpx
 from dotenv import load_dotenv
@@ -1146,6 +1149,7 @@ async def rag_query(
         effective_document_type = request.document_type.strip() if request.document_type and request.document_type.strip().lower() != "string" else None
 
         history_list = [h.model_dump() for h in request.history] if request.history else None
+        logger.info(f"[RAG_QUERY] query='{request.query}', history_count={len(history_list) if history_list else 0}, history={history_list}")
         result = await answer_query_async(
             query=request.query,
             history=history_list,
@@ -1208,6 +1212,7 @@ async def rag_query_stream(
     effective_document_type = request.document_type.strip() if request.document_type and request.document_type.strip().lower() != "string" else None
 
     history_list = [h.model_dump() for h in request.history] if request.history else None
+    logger.info(f"[RAG_STREAM] query='{request.query}', history_count={len(history_list) if history_list else 0}, history={history_list}")
     stream_generator = answer_query_stream_async(
         query=request.query,
         history=history_list,

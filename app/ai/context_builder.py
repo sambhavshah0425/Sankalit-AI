@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Tuple
 from app.ai.response_policy import UNTRUSTED_CONTENT_DISCLAIMER
 
 # Optimized character and chunk budget for local Qwen3:1.7b running on CPU
-MAX_CONTEXT_CHARACTERS = 4200
+MAX_CONTEXT_CHARACTERS = 3200
 MAX_CONTEXT_CHUNKS = 3
 
 

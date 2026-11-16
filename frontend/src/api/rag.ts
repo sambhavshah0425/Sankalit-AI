@@ -1,4 +1,4 @@
-import { apiClient } from './client';
+import { apiClient, getStoredToken, clearStoredTokens } from './client';
 import type { RAGQueryResponse } from '../types/chat';
 import type { HealthStatus, RAGStats } from '../types/document';
 
@@ -44,7 +44,7 @@ export async function askKnowledgeBaseStream(
   top_k = 3,
   min_score = 0.25
 ): Promise<void> {
-  const token = localStorage.getItem('sankalit_token');
+  const token = getStoredToken();
   const response = await fetch('/rag/query/stream', {
     method: 'POST',
     headers: {
@@ -62,7 +62,7 @@ export async function askKnowledgeBaseStream(
 
   if (!response.ok) {
     if (response.status === 401) {
-      localStorage.removeItem('sankalit_token');
+      clearStoredTokens();
       throw new Error('Authentication expired. Please log in.');
     }
     const errText = await response.text();
