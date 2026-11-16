@@ -63,10 +63,66 @@ def build_context_string(chunks: List[Dict[str, Any]]) -> str:
     return ctx
 
 
-def build_rag_prompt(query: str, context_str: str, system_prompt: Optional[str] = None) -> str:
-    """Construct full prompt separating system instructions from untrusted context."""
+def format_conversation_history(history: Optional[List[Dict[str, str]]], max_chars: int = 1500) -> str:
+    """Format recent conversation turns into a clean, compact block for prompt injection."""
+    if not history:
+        return ""
+    formatted_turns = []
+    for turn in history[-4:]:
+        role = turn.get("role", "user").capitalize()
+        content = turn.get("content", "").strip()
+        if not content:
+            continue
+        if len(content) > 800:
+            content = content[:800] + "..."
+        formatted_turns.append(f"{role}: {content}")
+    joined = "\n".join(formatted_turns)
+    if len(joined) > max_chars:
+        joined = joined[-max_chars:]
+    return joined
+
+
+def build_search_query(query: str, history: Optional[List[Dict[str, str]]] = None) -> str:
+    """
+    If the current query is anaphoric/conversational (short or refers to previous messages),
+    supplement it with context from the previous user turn to ensure robust semantic retrieval.
+    """
+    clean = query.strip()
+    if not history:
+        return clean
+    lower = clean.lower()
+    conversational_triggers = [
+        "what about", "tell me more", "explain that", "elaborate", "did you", "do you",
+        "is there more", "what else", "why", "how so", "point", "above", "previous",
+        "anything else", "detail", "details", "all of it", "all of them", "list all",
+        "tell me all", "told me", "miss anything", "missed anything"
+    ]
+    is_followup = len(clean.split()) <= 8 or any(t in lower for t in conversational_triggers)
+    if is_followup:
+        prev_user_queries = [h.get("content", "") for h in history if h.get("role") == "user" and h.get("content")]
+        if prev_user_queries:
+            last_user_query = prev_user_queries[-1].strip()
+            return f"{last_user_query} {clean}"
+    return clean
+
+
+def build_rag_prompt(
+    query: str,
+    context_str: str,
+    system_prompt: Optional[str] = None,
+    history: Optional[List[Dict[str, str]]] = None
+) -> str:
+    """Construct full prompt separating system instructions, context, history, and user question."""
     if system_prompt is None:
         system_prompt = build_system_prompt()
+
+    history_str = format_conversation_history(history)
+    history_section = ""
+    if history_str:
+        history_section = f"""\n### RECENT CONVERSATION HISTORY:
+{history_str}
+"""
+
     return f"""### SYSTEM INSTRUCTIONS:
 {system_prompt}
 
@@ -74,7 +130,7 @@ def build_rag_prompt(query: str, context_str: str, system_prompt: Optional[str] 
 <context>
 {context_str}
 </context>
-
+{history_section}
 ### USER QUESTION:
 {query}
 
@@ -83,6 +139,7 @@ def build_rag_prompt(query: str, context_str: str, system_prompt: Optional[str] 
 
 def answer_query(
     query: str,
+    history: Optional[List[Dict[str, str]]] = None,
     top_k: int = 3,
     min_score: float = 0.25,
     allowed_document_ids: Optional[List[int]] = None,
@@ -118,10 +175,11 @@ def answer_query(
     classification = classify_query(clean_query)
     norm_info = normalize_query(clean_query)
     effective_domain_slug = domain_slug or classification.get("domain_slug")
+    effective_search_query = build_search_query(norm_info["rewritten_query"], history)
 
     # Step 2: Semantic retrieval restricted to authorized documents
     retrieved_chunks = retrieve_relevant_chunks(
-        query=norm_info["rewritten_query"],
+        query=effective_search_query,
         top_k=top_k,
         min_score=min_score,
         allowed_document_ids=allowed_document_ids,
@@ -204,7 +262,7 @@ def answer_query(
     # Step 4: Context Construction
     context_str, included_chunks = build_rag_context(retrieved_chunks)
     system_prompt = build_system_prompt(db_path=db_path)
-    prompt = build_rag_prompt(clean_query, context_str, system_prompt)
+    prompt = build_rag_prompt(clean_query, context_str, system_prompt, history=history)
 
     sources = [
         {
@@ -266,6 +324,7 @@ def answer_query(
 
 async def answer_query_async(
     query: str,
+    history: Optional[List[Dict[str, str]]] = None,
     top_k: int = 3,
     min_score: float = 0.25,
     allowed_document_ids: Optional[List[int]] = None,
@@ -296,10 +355,11 @@ async def answer_query_async(
     classification = classify_query(clean_query)
     norm_info = normalize_query(clean_query)
     effective_domain_slug = domain_slug or classification.get("domain_slug")
+    effective_search_query = build_search_query(norm_info["rewritten_query"], history)
 
     # Step 2: Semantic retrieval restricted to authorized documents
     retrieved_chunks = retrieve_relevant_chunks(
-        query=norm_info["rewritten_query"],
+        query=effective_search_query,
         top_k=top_k,
         min_score=min_score,
         allowed_document_ids=allowed_document_ids,
@@ -381,7 +441,7 @@ async def answer_query_async(
     # Step 4: Context Construction
     context_str, included_chunks = build_rag_context(retrieved_chunks)
     system_prompt = build_system_prompt(db_path=db_path)
-    prompt = build_rag_prompt(clean_query, context_str, system_prompt)
+    prompt = build_rag_prompt(clean_query, context_str, system_prompt, history=history)
 
     sources = [
         {
@@ -443,6 +503,7 @@ async def answer_query_async(
 
 async def answer_query_stream_async(
     query: str,
+    history: Optional[List[Dict[str, str]]] = None,
     top_k: int = 3,
     min_score: float = 0.25,
     allowed_document_ids: Optional[List[int]] = None,
@@ -474,10 +535,11 @@ async def answer_query_stream_async(
     classification = classify_query(clean_query)
     norm_info = normalize_query(clean_query)
     effective_domain_slug = domain_slug or classification.get("domain_slug")
+    effective_search_query = build_search_query(norm_info["rewritten_query"], history)
 
     # Step 2: Semantic retrieval
     retrieved_chunks = retrieve_relevant_chunks(
-        query=norm_info["rewritten_query"],
+        query=effective_search_query,
         top_k=top_k,
         min_score=min_score,
         allowed_document_ids=allowed_document_ids,
@@ -559,7 +621,7 @@ async def answer_query_stream_async(
     # Step 4: Context Construction
     context_str, included_chunks = build_rag_context(retrieved_chunks)
     system_prompt = build_system_prompt(db_path=db_path)
-    prompt = build_rag_prompt(clean_query, context_str, system_prompt)
+    prompt = build_rag_prompt(clean_query, context_str, system_prompt, history=history)
 
     sources = [
         {

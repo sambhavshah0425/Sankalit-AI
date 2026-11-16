@@ -178,8 +178,14 @@ class DocumentPermissionsUpdateRequest(BaseModel):
     permissions: List[DocumentPermissionItem]
 
 
+class ChatHistoryItem(BaseModel):
+    role: str = Field(pattern="^(user|assistant)$")
+    content: str = Field(max_length=2000)
+
+
 class RAGQueryRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000, description="Natural language question to ask company knowledge base")
+    history: Optional[List[ChatHistoryItem]] = Field(default=None, description="Recent conversation turns for continuity")
     top_k: int = Field(default=3, ge=1, le=20, description="Maximum number of context chunks to retrieve")
     min_score: float = Field(default=0.25, ge=0.0, le=1.0, description="Minimum cosine similarity threshold")
     detailed: bool = Field(default=False, description="Set to true if full technical retrieval metadata and sources are required")
@@ -1139,8 +1145,10 @@ async def rag_query(
         effective_project_name = request.project_name.strip() if request.project_name and request.project_name.strip().lower() != "string" else None
         effective_document_type = request.document_type.strip() if request.document_type and request.document_type.strip().lower() != "string" else None
 
+        history_list = [h.model_dump() for h in request.history] if request.history else None
         result = await answer_query_async(
             query=request.query,
+            history=history_list,
             top_k=request.top_k,
             min_score=request.min_score,
             allowed_document_ids=allowed_ids,
@@ -1199,8 +1207,10 @@ async def rag_query_stream(
     effective_project_name = request.project_name.strip() if request.project_name and request.project_name.strip().lower() != "string" else None
     effective_document_type = request.document_type.strip() if request.document_type and request.document_type.strip().lower() != "string" else None
 
+    history_list = [h.model_dump() for h in request.history] if request.history else None
     stream_generator = answer_query_stream_async(
         query=request.query,
+        history=history_list,
         top_k=request.top_k,
         min_score=request.min_score,
         allowed_document_ids=allowed_ids,

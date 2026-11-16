@@ -14,8 +14,14 @@ export interface StreamCallbacks {
   onError?: (err: Error) => void;
 }
 
+export interface ChatHistoryPayload {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
 export async function askKnowledgeBase(
   query: string,
+  history?: ChatHistoryPayload[],
   top_k = 3,
   min_score = 0.25
 ): Promise<RAGQueryResponse> {
@@ -23,6 +29,7 @@ export async function askKnowledgeBase(
     method: 'POST',
     body: JSON.stringify({
       query,
+      history,
       top_k,
       min_score,
       detailed: true, // Request citation metadata for UI drawer
@@ -33,6 +40,7 @@ export async function askKnowledgeBase(
 export async function askKnowledgeBaseStream(
   query: string,
   callbacks: StreamCallbacks,
+  history?: ChatHistoryPayload[],
   top_k = 3,
   min_score = 0.25
 ): Promise<void> {
@@ -45,6 +53,7 @@ export async function askKnowledgeBaseStream(
     },
     body: JSON.stringify({
       query,
+      history,
       top_k,
       min_score,
       detailed: true,

@@ -144,6 +144,15 @@ export const ChatProvider: React.FC<{ children: React.ReactNode }> = ({ children
       })
     );
 
+    // Capture recent conversation turns for multi-turn context
+    const historyPayload = targetSession.messages
+      .slice(-4)
+      .filter((m) => !m.isError && m.content.trim().length > 0)
+      .map((m) => ({
+        role: m.role,
+        content: m.content.length > 1000 ? `${m.content.slice(0, 1000)}...` : m.content,
+      }));
+
     setIsGenerating(true);
 
     const assistantMsgId = `msg_a_${Date.now()}`;
@@ -227,13 +236,14 @@ export const ChatProvider: React.FC<{ children: React.ReactNode }> = ({ children
             console.error('Streaming error callback:', err);
           },
         },
+        historyPayload,
         3,
         0.25
       );
     } catch (err: any) {
       // If streaming fails (e.g. proxy or old backend), fallback to non-streaming endpoint
       try {
-        const response = await askKnowledgeBase(trimmed, 3, 0.25);
+        const response = await askKnowledgeBase(trimmed, historyPayload, 3, 0.25);
         setSessions((prev) =>
           prev.map((s) => {
             if (s.id === targetSessionId) {
