@@ -3,7 +3,7 @@ from pypdf import PdfReader
 from docx import Document
 
 
-SUPPORTED_EXTENSIONS = {".pdf", ".docx"}
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".md", ".txt"}
 
 
 def extract_pdf(file_path: str) -> str:
@@ -71,13 +71,14 @@ def load_document(file_path: str) -> dict:
 
     if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
         raise ValueError(
-            "Unsupported file format. Only PDF and DOCX are supported."
+            "Unsupported file format. Only PDF, DOCX, and Markdown (.md, .txt) are supported."
         )
 
     try:
         if path.suffix.lower() == ".pdf":
             extracted_text = extract_pdf(str(path))
-
+        elif path.suffix.lower() in {".md", ".markdown", ".txt"}:
+            extracted_text = path.read_text(encoding="utf-8", errors="replace")
         else:
             extracted_text = extract_docx(str(path))
 

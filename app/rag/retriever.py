@@ -1,4 +1,4 @@
-"""Semantic retrieval engine with security authorization and domain-aware filtering.
+"""Hybrid semantic and keyword retrieval engine with security authorization and domain-aware filtering.
 """
 
 import logging
@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.rag.embedder import generate_single_embedding
-from app.rag.vector_store import get_db, search_similar_chunks
+from app.rag.vector_store import get_db, search_hybrid_chunks, search_similar_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -26,17 +26,20 @@ def retrieve_relevant_chunks(
     project_name: Optional[str] = None,
     document_type: Optional[str] = None,
     filename: Optional[str] = None,
-    db_path: Optional[Path] = None
+    db_path: Optional[Path] = None,
+    use_hybrid: bool = True,
+    preferred_domain_slug: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Perform semantic retrieval against indexed document chunks:
+    Perform hybrid retrieval against indexed document chunks:
     1. Validate query input.
     2. Check authorized document boundaries (short-circuits if 0 permitted documents).
     3. Resolve domain_id from domain_slug if provided.
     4. Generate query embedding via nomic-embed-text.
-    5. Calculate cosine similarity against stored chunks of AUTHORIZED documents only.
-    6. Filter by minimum similarity threshold and metadata criteria.
-    7. Rank and return top-k most relevant chunks with rich metadata.
+    5. Perform Hybrid Retrieval combining BM25 keyword search via SQLite FTS5 and Dense Vector Retrieval.
+    6. Merge and rank via Reciprocal Rank Fusion (RRF) for enterprise precision.
+    7. Filter by minimum similarity threshold and metadata criteria.
+    8. Return top-k most relevant chunks with rich metadata.
     """
     if not query or not query.strip():
         logger.warning("Empty query received in retriever.")
@@ -59,23 +62,44 @@ def retrieve_relevant_chunks(
             ).fetchone()
             if row:
                 effective_domain_id = row["id"]
+            else:
+                logger.warning("Domain slug '%s' not found in taxonomy; restricting to empty scope.", domain_slug)
+                effective_domain_id = -1
 
     # Generate embedding for the query
     query_embedding = generate_single_embedding(clean_query)
 
-    # Search vector store filtering by authorized document IDs and metadata
-    results = search_similar_chunks(
-        query_embedding=query_embedding,
-        top_k=top_k,
-        min_score=min_score,
-        allowed_document_ids=allowed_document_ids,
-        domain_id=effective_domain_id,
-        category_id=category_id,
-        department_id=department_id,
-        project_name=project_name,
-        document_type=document_type,
-        filename=filename,
-        db_path=db_path
-    )
+    # Search vector store using Hybrid Search (BM25 + Dense Semantic RRF) or fallback to Vector
+    if use_hybrid:
+        results = search_hybrid_chunks(
+            query=clean_query,
+            query_embedding=query_embedding,
+            top_k=top_k,
+            min_score=min_score,
+            allowed_document_ids=allowed_document_ids,
+            domain_id=effective_domain_id,
+            category_id=category_id,
+            department_id=department_id,
+            project_name=project_name,
+            document_type=document_type,
+            filename=filename,
+            db_path=db_path,
+            preferred_domain_slug=preferred_domain_slug,
+        )
+    else:
+        results = search_similar_chunks(
+            query_embedding=query_embedding,
+            top_k=top_k,
+            min_score=min_score,
+            allowed_document_ids=allowed_document_ids,
+            domain_id=effective_domain_id,
+            category_id=category_id,
+            department_id=department_id,
+            project_name=project_name,
+            document_type=document_type,
+            filename=filename,
+            db_path=db_path,
+            preferred_domain_slug=preferred_domain_slug,
+        )
 
     return results

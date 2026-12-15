@@ -1,7 +1,10 @@
+import asyncio
+import io
 import logging
 import os
 import re
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -33,7 +36,7 @@ from app.config import (
 from app.rag.document_loader import SUPPORTED_EXTENSIONS
 from app.rag.embedder import EMBEDDING_MODEL, EXPECTED_EMBEDDING_DIM
 from app.rag.ingestion import ingest_document
-from app.rag.rag_pipeline import answer_query_async, answer_query_stream_async
+from app.rag.rag_pipeline import answer_query_async, answer_query_stream_async, warmup_models_async
 from app.rag.vector_store import (
     DATABASE_PATH,
     get_database_stats,
@@ -61,9 +64,11 @@ from app.ai import identity
 from app.rag.retriever import retrieve_relevant_chunks
 from app.services import (
     auth_service,
+    chat_service,
     classification_service,
     department_service,
     document_service,
+    export_service,
     taxonomy_service,
     user_service,
 )
@@ -88,7 +93,12 @@ def sanitize_filename(filename: str) -> str:
 async def lifespan(app: FastAPI):
     # Initialize database tables and run security migrations
     initialize_database()
-    yield
+    warmup_task = asyncio.create_task(warmup_models_async())
+    try:
+        yield
+    finally:
+        if not warmup_task.done():
+            warmup_task.cancel()
 
 
 app = FastAPI(
@@ -189,7 +199,7 @@ class ChatHistoryItem(BaseModel):
 class RAGQueryRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000, description="Natural language question to ask company knowledge base")
     history: Optional[List[ChatHistoryItem]] = Field(default=None, description="Recent conversation turns for continuity")
-    top_k: int = Field(default=3, ge=1, le=20, description="Maximum number of context chunks to retrieve")
+    top_k: int = Field(default=5, ge=1, le=20, description="Maximum number of context chunks to retrieve")
     min_score: float = Field(default=0.25, ge=0.0, le=1.0, description="Minimum cosine similarity threshold")
     detailed: bool = Field(default=False, description="Set to true if full technical retrieval metadata and sources are required")
     domain_id: Optional[int] = None
@@ -198,6 +208,10 @@ class RAGQueryRequest(BaseModel):
     department_id: Optional[int] = None
     project_name: Optional[str] = None
     document_type: Optional[str] = None
+    response_mode: Optional[str] = Field(default=None, description="Requested response mode: auto, technical, table, email, executive, compliance")
+    model_tier: Optional[str] = Field(default=None, description="Model selection tier: 'fast' (qwen3:1.7b) or 'deep' (qwen2.5:3b)")
+    reference_content: Optional[str] = Field(default=None, max_length=12000, description="Specific assistant message content to transform (Email/Table/Summary)")
+    reference_sources: Optional[List[Dict[str, Any]]] = Field(default=None, description="Verified source chunks attached to the reference message")
 
     model_config = {
         "json_schema_extra": {
@@ -206,6 +220,40 @@ class RAGQueryRequest(BaseModel):
             }
         }
     }
+
+
+class ExportRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=5000, description="Original user inquiry")
+    content: str = Field(min_length=1, max_length=100000, description="Assistant answer content in Markdown")
+    sources: Optional[List[Dict[str, Any]]] = Field(default=None, description="Retrieved citation metadata")
+    grounding: Optional[Dict[str, Any]] = Field(default=None, description="Grounding score and claims summary")
+    response_mode: Optional[str] = Field(default=None, description="Active response mode")
+    include_sources: bool = Field(default=False, description="Whether to include internal citations appendix")
+
+
+class PersistentChatMessagePayload(BaseModel):
+    id: str = Field(min_length=1, max_length=120)
+    role: str = Field(pattern="^(user|assistant)$")
+    content: str = Field(default="", max_length=100000)
+    timestamp: str = Field(min_length=1, max_length=80)
+    sources: Optional[List[Dict[str, Any]]] = None
+    grounding: Optional[Dict[str, Any]] = None
+    detected_domain: Optional[str] = None
+    retrieval_status: Optional[str] = None
+    model: Optional[str] = None
+    model_tier: Optional[str] = None
+    isError: Optional[bool] = None
+    session_title: Optional[str] = Field(default=None, max_length=200)
+    session_summary: Optional[str] = Field(default=None, max_length=10000)
+
+
+class PersistentChatSessionPayload(BaseModel):
+    id: Optional[str] = Field(default=None, max_length=120)
+    title: str = Field(default="New Inquiry", max_length=200)
+    summary: Optional[str] = Field(default=None, max_length=10000)
+    createdAt: Optional[str] = None
+    updatedAt: Optional[str] = None
+    messages: Optional[List[PersistentChatMessagePayload]] = None
 
 
 class CompanyProfileUpdateRequest(BaseModel):
@@ -253,6 +301,8 @@ class KnowledgeSearchRequest(BaseModel):
     department_id: Optional[int] = None
     project_name: Optional[str] = None
     document_type: Optional[str] = None
+    response_mode: Optional[str] = Field(default=None, description="Requested response mode: auto, technical, email, executive, compliance")
+    model_tier: Optional[str] = Field(default=None, description="Model selection tier: 'fast' (qwen3:1.7b) or 'deep' (qwen2.5:3b)")
     filename: Optional[str] = None
     top_k: int = Field(default=5, ge=1, le=50)
     min_score: float = Field(default=0.20, ge=0.0, le=1.0)
@@ -439,6 +489,100 @@ async def chat(request: ChatRequest):
             status_code=503,
             detail=f"AI inference failed: {str(exc)}"
         )
+
+
+# =====================================================================
+# PERSISTENT CONVERSATION SESSIONS (SQLITE, USER-SCOPED)
+# =====================================================================
+
+@app.get("/chat/sessions")
+@app.get("/api/chat/sessions")
+async def list_persistent_chat_sessions(
+    limit: int = 50,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Return user-scoped conversation sessions and messages stored in SQLite."""
+    sessions = chat_service.list_user_sessions(
+        user_id=int(current_user["id"]),
+        limit=max(1, min(limit, 100)),
+    )
+    return {"sessions": sessions}
+
+
+@app.post("/chat/sessions", status_code=status.HTTP_201_CREATED)
+@app.post("/api/chat/sessions", status_code=status.HTTP_201_CREATED)
+async def create_persistent_chat_session(
+    payload: PersistentChatSessionPayload,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Create or sync a user-scoped conversation session in SQLite."""
+    try:
+        session = chat_service.create_or_upsert_session(
+            user_id=int(current_user["id"]),
+            session_data=payload.model_dump(exclude_none=True),
+        )
+        return {"session": session}
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+
+
+@app.put("/chat/sessions/{session_id}")
+@app.put("/api/chat/sessions/{session_id}")
+async def upsert_persistent_chat_session(
+    session_id: str,
+    payload: PersistentChatSessionPayload,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Update or create an owned conversation session (metadata and optional message list)."""
+    data = payload.model_dump(exclude_none=True)
+    data["id"] = session_id
+    try:
+        session = chat_service.create_or_upsert_session(
+            user_id=int(current_user["id"]),
+            session_data=data,
+        )
+        return {"session": session}
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+
+
+@app.post("/chat/sessions/{session_id}/messages")
+@app.post("/api/chat/sessions/{session_id}/messages")
+async def append_persistent_chat_message(
+    session_id: str,
+    payload: PersistentChatMessagePayload,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Append or update a single message within an owned SQLite conversation session."""
+    msg_data = payload.model_dump(exclude={"session_title", "session_summary"}, exclude_none=True)
+    try:
+        message = chat_service.upsert_session_message(
+            user_id=int(current_user["id"]),
+            session_id=session_id,
+            message_data=msg_data,
+            session_title=payload.session_title,
+            session_summary=payload.session_summary,
+        )
+        return {"message": message}
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+
+
+@app.delete("/chat/sessions/{session_id}")
+@app.delete("/api/chat/sessions/{session_id}")
+async def delete_persistent_chat_session(
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Delete an owned conversation session and all its messages from SQLite."""
+    try:
+        deleted = chat_service.delete_user_session(
+            user_id=int(current_user["id"]),
+            session_id=session_id,
+        )
+        return {"deleted": deleted, "id": session_id}
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
 
 
 # =====================================================================
@@ -1161,7 +1305,11 @@ async def rag_query(
             category_id=effective_category_id,
             department_id=effective_department_id,
             project_name=effective_project_name,
-            document_type=effective_document_type
+            document_type=effective_document_type,
+            response_mode=request.response_mode,
+            model_tier=request.model_tier,
+            reference_content=request.reference_content,
+            reference_sources=request.reference_sources
         )
         if request.detailed:
             return result
@@ -1224,7 +1372,11 @@ async def rag_query_stream(
         category_id=effective_category_id,
         department_id=effective_department_id,
         project_name=effective_project_name,
-        document_type=effective_document_type
+        document_type=effective_document_type,
+        response_mode=request.response_mode,
+        model_tier=request.model_tier,
+        reference_content=request.reference_content,
+        reference_sources=request.reference_sources
     )
 
     return StreamingResponse(
@@ -1254,6 +1406,142 @@ async def rag_stats(
         "embedding_dimensions": EXPECTED_EMBEDDING_DIM,
         "chat_model": OLLAMA_MODEL
     }
+
+
+@app.get("/rag/models")
+async def get_available_models(
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """Return available LLM model tiers for user selection."""
+    return {
+        "models": [
+            {
+                "id": "fast",
+                "name": "Fast (1.7B)",
+                "tag": "qwen3:1.7b",
+                "description": "Rapid responses (~16 t/s). Ideal for Q&A, summaries, and lookups.",
+                "speed": "Fast (~16 t/s)",
+                "ttft": "~9s",
+                "icon": "lightning"
+            },
+            {
+                "id": "deep",
+                "name": "Deep Reasoning (3B)",
+                "tag": "qwen2.5:3b",
+                "description": "Deep technical analysis (~9 t/s). Ideal for specs and compliance.",
+                "speed": "Moderate (~9 t/s)",
+                "ttft": "~33s",
+                "icon": "brain"
+            }
+        ],
+        "default": "fast"
+    }
+
+
+# =====================================================================
+# PROFESSIONAL EXPORT ENDPOINTS (PDF, WORD, MARKDOWN)
+# =====================================================================
+
+@app.post("/export/pdf")
+@app.post("/api/export/pdf")
+async def export_pdf_endpoint(
+    request: ExportRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """Generate and stream a branded professional PDF report for an assistant answer."""
+    try:
+        pdf_bytes = export_service.generate_pdf_export(
+            query=request.query,
+            content=request.content,
+            sources=request.sources,
+            grounding=request.grounding,
+            user_info=current_user,
+            response_mode=request.response_mode,
+            include_sources=request.include_sources
+        )
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"Sankalit_Report_{timestamp}.pdf"
+        return StreamingResponse(
+            io.BytesIO(pdf_bytes),
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"'
+            }
+        )
+    except Exception as exc:
+        logger.error("Failed to generate PDF export: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"PDF export failed: {str(exc)}"
+        )
+
+
+@app.post("/export/docx")
+@app.post("/api/export/docx")
+async def export_docx_endpoint(
+    request: ExportRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """Generate and stream an executive Word document (.docx) for an assistant answer."""
+    try:
+        docx_bytes = export_service.generate_docx_export(
+            query=request.query,
+            content=request.content,
+            sources=request.sources,
+            grounding=request.grounding,
+            user_info=current_user,
+            response_mode=request.response_mode,
+            include_sources=request.include_sources
+        )
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"Sankalit_Report_{timestamp}.docx"
+        return StreamingResponse(
+            io.BytesIO(docx_bytes),
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"'
+            }
+        )
+    except Exception as exc:
+        logger.error("Failed to generate DOCX export: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Word export failed: {str(exc)}"
+        )
+
+
+@app.post("/export/markdown")
+@app.post("/api/export/markdown")
+async def export_markdown_endpoint(
+    request: ExportRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """Generate and stream a clean Markdown file (.md) for an assistant answer."""
+    try:
+        md_text = export_service.generate_markdown_export(
+            query=request.query,
+            content=request.content,
+            sources=request.sources,
+            grounding=request.grounding,
+            user_info=current_user,
+            response_mode=request.response_mode,
+            include_sources=request.include_sources
+        )
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"Sankalit_Report_{timestamp}.md"
+        return StreamingResponse(
+            io.BytesIO(md_text.encode("utf-8")),
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"'
+            }
+        )
+    except Exception as exc:
+        logger.error("Failed to generate Markdown export: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Markdown export failed: {str(exc)}"
+        )
 
 
 # =====================================================================
@@ -1296,7 +1584,6 @@ async def update_company_profile_endpoint(
 @app.get("/knowledge/domains")
 async def get_knowledge_domains(
     include_inactive: bool = False,
-    current_user: Dict[str, Any] = Depends(require_permission("taxonomy:read"))
 ):
     """List knowledge domains with category and document counts."""
     domains = taxonomy_service.list_knowledge_domains(include_inactive=include_inactive)

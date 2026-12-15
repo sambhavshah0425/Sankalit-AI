@@ -28,7 +28,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({ onSelectPrompt }) => {
   }
 
   return (
-    <div className="chat-scroll-stable flex-1 overflow-y-auto px-4 sm:px-6 pt-7 pb-[132px] w-full">
+    <div className="chat-scroll-stable flex-1 overflow-y-auto px-4 sm:px-6 pt-7 pb-[260px] w-full">
       {/* 840px Centered Reading Column */}
       <div className="chat-reading-container">
         {messages.map((msg) =>
@@ -40,7 +40,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({ onSelectPrompt }) => {
         )}
 
         {isGenerating && <LoadingIndicator />}
-        <div ref={bottomRef} className="h-4" />
+        <div ref={bottomRef} className="h-8" />
       </div>
     </div>
   );

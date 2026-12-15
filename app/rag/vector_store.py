@@ -1,13 +1,75 @@
 import json
+import logging
 import math
+from operator import mul
+import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 from app.config import DATABASE_PATH
 
 EXPECTED_EMBEDDING_DIM = 768
+
+_VECTOR_CACHE_LOCK = threading.Lock()
+_NORMALIZED_VECTOR_CACHE: Dict[str, Dict[int, Tuple[float, ...]]] = {}
+
+
+def _to_unit_tuple(vec: List[float]) -> Optional[Tuple[float, ...]]:
+    """Return a unit-normalized float tuple, or None for zero-magnitude vectors."""
+    if not vec:
+        return None
+    mag = math.sqrt(sum(map(mul, vec, vec)))
+    if mag == 0.0:
+        return None
+    inv = 1.0 / mag
+    return tuple(x * inv for x in vec)
+
+
+def _get_db_cache_key(db_path: Optional[Path]) -> str:
+    return str((Path(db_path) if db_path else DATABASE_PATH).resolve())
+
+
+def _invalidate_vector_cache(db_path: Optional[Path] = None) -> None:
+    key = _get_db_cache_key(db_path)
+    with _VECTOR_CACHE_LOCK:
+        _NORMALIZED_VECTOR_CACHE.pop(key, None)
+
+
+def warmup_vector_cache(db_path: Optional[Path] = None) -> int:
+    """Pre-load active chunk unit vectors into memory so the first query avoids cold JSON parsing."""
+    db_key = _get_db_cache_key(db_path)
+    with _VECTOR_CACHE_LOCK:
+        existing = _NORMALIZED_VECTOR_CACHE.get(db_key)
+        if existing:
+            return len(existing)
+    loaded: Dict[int, Tuple[float, ...]] = {}
+    with get_db(db_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT c.id, c.embedding
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE d.status = 'active'
+            """
+        ).fetchall()
+    for row in rows:
+        try:
+            parsed = json.loads(row["embedding"])
+            if isinstance(parsed, list) and parsed:
+                uvec = _to_unit_tuple(parsed)
+                if uvec is not None:
+                    loaded[row["id"]] = uvec
+        except (json.JSONDecodeError, ValueError, TypeError):
+            continue
+    if loaded:
+        with _VECTOR_CACHE_LOCK:
+            _NORMALIZED_VECTOR_CACHE[db_key] = loaded
+    return len(loaded)
 
 
 def get_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
@@ -39,6 +101,7 @@ def get_db(db_path: Optional[Path] = None) -> Generator[sqlite3.Connection, None
 
 def initialize_database(db_path: Optional[Path] = None) -> None:
     """Create the document and chunk tables, necessary indexes, and run migrations."""
+    _invalidate_vector_cache(db_path)
     with get_db(db_path) as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS documents (
@@ -80,6 +143,41 @@ def initialize_database(db_path: Optional[Path] = None) -> None:
             CREATE INDEX IF NOT EXISTS idx_documents_content_hash
             ON documents(content_hash)
         """)
+
+        # SQLite FTS5 Full-Text Search virtual table with external content sync
+        connection.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS document_chunks_fts USING fts5(
+                text,
+                content='document_chunks',
+                content_rowid='id'
+            );
+        """)
+
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON document_chunks BEGIN
+                INSERT INTO document_chunks_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+        """)
+
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON document_chunks BEGIN
+                INSERT INTO document_chunks_fts(document_chunks_fts, rowid, text) VALUES('delete', old.id, old.text);
+            END;
+        """)
+
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON document_chunks BEGIN
+                INSERT INTO document_chunks_fts(document_chunks_fts, rowid, text) VALUES('delete', old.id, old.text);
+                INSERT INTO document_chunks_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+        """)
+
+        # Rebuild/sync FTS5 index for any pre-existing chunks
+        try:
+            connection.execute("INSERT INTO document_chunks_fts(document_chunks_fts) VALUES ('rebuild');")
+        except Exception:
+            pass
+
         connection.commit()
 
     # Apply RBAC, users, departments, and security schema migrations
@@ -104,9 +202,9 @@ def calculate_cosine_similarity(
             f"Vector dimensions do not match: {len(vector_a)} != {len(vector_b)}"
         )
 
-    dot_product = sum(a * b for a, b in zip(vector_a, vector_b))
-    magnitude_a = math.sqrt(sum(a * a for a in vector_a))
-    magnitude_b = math.sqrt(sum(b * b for b in vector_b))
+    dot_product = sum(map(mul, vector_a, vector_b))
+    magnitude_a = math.sqrt(sum(map(mul, vector_a, vector_a)))
+    magnitude_b = math.sqrt(sum(map(mul, vector_b, vector_b)))
 
     if magnitude_a == 0.0 or magnitude_b == 0.0:
         return 0.0
@@ -304,12 +402,26 @@ def delete_document(
     Returns True if deleted, False if document was not found.
     """
     with get_db(db_path) as connection:
+        chunk_rows = connection.execute(
+            "SELECT id FROM document_chunks WHERE document_id = ?",
+            (document_id,)
+        ).fetchall()
+        deleted_chunk_ids = [r["id"] for r in chunk_rows]
         cursor = connection.execute(
             "DELETE FROM documents WHERE id = ?",
             (document_id,)
         )
         connection.commit()
-        return cursor.rowcount > 0
+        deleted = cursor.rowcount > 0
+
+    if deleted and deleted_chunk_ids:
+        db_key = _get_db_cache_key(db_path)
+        with _VECTOR_CACHE_LOCK:
+            cache = _NORMALIZED_VECTOR_CACHE.get(db_key)
+            if cache:
+                for cid in deleted_chunk_ids:
+                    cache.pop(cid, None)
+    return deleted
 
 
 def save_document(
@@ -456,7 +568,24 @@ def save_document(
                 chunk_records
             )
 
+            inserted_rows = connection.execute(
+                "SELECT id, chunk_index FROM document_chunks WHERE document_id = ? ORDER BY chunk_index ASC",
+                (document_id,)
+            ).fetchall()
             connection.commit()
+
+            db_key = _get_db_cache_key(db_path)
+            emb_by_idx = {c["chunk_index"]: c["embedding"] for c in chunks}
+            with _VECTOR_CACHE_LOCK:
+                cache = _NORMALIZED_VECTOR_CACHE.get(db_key)
+                if cache is not None:
+                    for row in inserted_rows:
+                        raw_vec = emb_by_idx.get(row["chunk_index"])
+                        if raw_vec:
+                            uvec = _to_unit_tuple(raw_vec)
+                            if uvec is not None:
+                                cache[row["id"]] = uvec
+
             return document_id
 
         except Exception:
@@ -475,7 +604,8 @@ def search_similar_chunks(
     project_name: Optional[str] = None,
     document_type: Optional[str] = None,
     filename: Optional[str] = None,
-    db_path: Optional[Path] = None
+    db_path: Optional[Path] = None,
+    preferred_domain_slug: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Find top_k most similar document chunks matching query_embedding.
@@ -500,14 +630,25 @@ def search_similar_chunks(
     if allowed_document_ids is not None and len(allowed_document_ids) == 0:
         return []
 
+    query_unit = _to_unit_tuple(query_embedding)
+    if query_unit is None:
+        return []
+
+    db_key = _get_db_cache_key(db_path)
+    with _VECTOR_CACHE_LOCK:
+        cached_map = dict(_NORMALIZED_VECTOR_CACHE.get(db_key, {}))
+
+    need_embeddings_in_select = len(cached_map) == 0
+    embedding_col = "c.embedding," if need_embeddings_in_select else ""
+
     with get_db(db_path) as connection:
-        query = """
+        query = f"""
             SELECT
                 c.id AS chunk_id,
                 c.document_id,
                 c.chunk_index,
                 c.text,
-                c.embedding,
+                {embedding_col}
                 d.filename,
                 d.file_type,
                 d.document_title,
@@ -563,15 +704,50 @@ def search_similar_chunks(
 
         rows = connection.execute(query, params).fetchall()
 
+        missing_ids = [row["chunk_id"] for row in rows if row["chunk_id"] not in cached_map] if not need_embeddings_in_select else []
+        newly_cached: Dict[int, Tuple[float, ...]] = {}
+        if missing_ids:
+            for start in range(0, len(missing_ids), 500):
+                batch_ids = missing_ids[start:start + 500]
+                ph = ",".join("?" for _ in batch_ids)
+                emb_rows = connection.execute(
+                    f"SELECT id, embedding FROM document_chunks WHERE id IN ({ph})",
+                    batch_ids,
+                ).fetchall()
+                for er in emb_rows:
+                    try:
+                        parsed = json.loads(er["embedding"])
+                        if isinstance(parsed, list) and len(parsed) == len(query_unit):
+                            uvec = _to_unit_tuple(parsed)
+                            if uvec is not None:
+                                newly_cached[er["id"]] = uvec
+                    except (json.JSONDecodeError, ValueError, TypeError):
+                        continue
+
+    if need_embeddings_in_select:
+        for row in rows:
+            cid = row["chunk_id"]
+            if cid not in cached_map:
+                try:
+                    parsed = json.loads(row["embedding"])
+                    if isinstance(parsed, list) and len(parsed) == len(query_unit):
+                        uvec = _to_unit_tuple(parsed)
+                        if uvec is not None:
+                            newly_cached[cid] = uvec
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    continue
+
+    if newly_cached:
+        cached_map.update(newly_cached)
+        with _VECTOR_CACHE_LOCK:
+            _NORMALIZED_VECTOR_CACHE.setdefault(db_key, {}).update(newly_cached)
+
     results = []
     for row in rows:
-        try:
-            stored_embedding = json.loads(row["embedding"])
-            if not isinstance(stored_embedding, list) or len(stored_embedding) != len(query_embedding):
-                continue
-            score = calculate_cosine_similarity(query_embedding, stored_embedding)
-        except (json.JSONDecodeError, ValueError, TypeError):
+        unit_vec = cached_map.get(row["chunk_id"])
+        if unit_vec is None or len(unit_vec) != len(query_unit):
             continue
+        score = sum(map(mul, query_unit, unit_vec))
 
         if score >= min_score:
             results.append({
@@ -596,6 +772,298 @@ def search_similar_chunks(
 
     results.sort(key=lambda item: item["similarity"], reverse=True)
     return results[:top_k]
+
+
+def sanitize_fts_query(query: str) -> str:
+    """
+    Sanitize a user query into safe, balanced SQLite FTS5 MATCH syntax.
+    Extracts alphanumeric tokens (plus underscores/dashes), filters basic conversational stop words,
+    and joins keywords with OR to ensure high recall without syntax crashes.
+    """
+    if not query or not query.strip():
+        return ""
+
+    raw_tokens = re.findall(r'[a-zA-Z0-9_\-]+', query.strip())
+    if not raw_tokens:
+        return ""
+
+    tokens: List[str] = []
+    for t in raw_tokens:
+        tokens.append(t)
+        if "-" in t:
+            parts = [p for p in t.split("-") if p]
+            tokens.extend(parts)
+
+    stop_words = {
+        "the", "is", "at", "which", "on", "what", "how", "why", "who", "where",
+        "when", "in", "for", "to", "a", "an", "and", "or", "of", "with", "do",
+        "does", "did", "are", "was", "were", "be", "been", "has", "have", "had",
+        "will", "would", "could", "should", "may", "might", "can", "tell", "me",
+        "about", "please", "i", "my", "our", "we", "you", "your", "it", "its",
+        "this", "that", "these", "those", "there", "their", "they", "them",
+        "from", "into", "by", "as", "any", "some", "all", "more", "most",
+        "explain", "describe", "give", "show", "simple", "way", "main",
+        "sankalit", "consultant", "company", "system", "systems",
+    }
+
+    filtered = [t for t in tokens if t.lower() not in stop_words and len(t) > 1]
+    effective = filtered if filtered else tokens
+
+    # Preserve uniqueness while maintaining order
+    unique_tokens = list(dict.fromkeys(effective))
+
+    # Wrap each keyword in double quotes to prevent FTS5 operator collisions
+    return " OR ".join(f'"{t}"' for t in unique_tokens)
+
+
+def search_bm25_chunks(
+    query: str,
+    top_k: int = 10,
+    allowed_document_ids: Optional[List[int]] = None,
+    domain_id: Optional[int] = None,
+    category_id: Optional[int] = None,
+    department_id: Optional[int] = None,
+    project_name: Optional[str] = None,
+    document_type: Optional[str] = None,
+    filename: Optional[str] = None,
+    db_path: Optional[Path] = None,
+    preferred_domain_slug: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Search document chunks using SQLite FTS5 BM25 keyword ranking.
+    Respects document security boundaries, metadata filters, and active status.
+    """
+    if top_k <= 0:
+        raise ValueError("top_k must be greater than zero.")
+
+    if not query or not query.strip():
+        return []
+
+    if allowed_document_ids is not None and len(allowed_document_ids) == 0:
+        return []
+
+    fts_query = sanitize_fts_query(query)
+    if not fts_query:
+        return []
+
+    with get_db(db_path) as connection:
+        sql = """
+            SELECT
+                c.id AS chunk_id,
+                c.document_id,
+                c.chunk_index,
+                c.text,
+                c.embedding,
+                d.filename,
+                d.file_type,
+                d.document_title,
+                d.domain_id,
+                kd.name as domain_name,
+                kd.slug as domain_slug,
+                d.category_id,
+                kc.name as category_name,
+                kc.slug as category_slug,
+                d.project_name,
+                d.document_version,
+                d.document_type,
+                bm25(document_chunks_fts) AS bm25_score
+            FROM document_chunks_fts
+            JOIN document_chunks c ON c.id = document_chunks_fts.rowid
+            JOIN documents d ON d.id = c.document_id
+            LEFT JOIN knowledge_domains kd ON kd.id = d.domain_id
+            LEFT JOIN knowledge_categories kc ON kc.id = d.category_id
+            WHERE d.status = 'active'
+              AND document_chunks_fts MATCH ?
+        """
+        params: List[Any] = [fts_query]
+
+        if allowed_document_ids is not None:
+            placeholders = ",".join("?" for _ in allowed_document_ids)
+            sql += f" AND c.document_id IN ({placeholders})"
+            params.extend(allowed_document_ids)
+
+        if domain_id is not None:
+            sql += " AND d.domain_id = ?"
+            params.append(domain_id)
+
+        if category_id is not None:
+            sql += " AND d.category_id = ?"
+            params.append(category_id)
+
+        if department_id is not None:
+            sql += """ AND d.id IN (
+                SELECT document_id FROM document_departments WHERE department_id = ?
+            )"""
+            params.append(department_id)
+
+        if project_name:
+            sql += " AND d.project_name LIKE ?"
+            params.append(f"%{project_name}%")
+
+        if document_type:
+            sql += " AND d.document_type = ?"
+            params.append(document_type)
+
+        if filename:
+            sql += " AND d.filename LIKE ?"
+            params.append(f"%{filename}%")
+
+        sql += " ORDER BY bm25_score ASC LIMIT ?"
+        params.append(top_k)
+
+        try:
+            rows = connection.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as e:
+            logger.warning("FTS5 query failed for '%s': %s", fts_query, e)
+            return []
+
+    results = []
+    for row in rows:
+        results.append({
+            "chunk_id": row["chunk_id"],
+            "document_id": row["document_id"],
+            "filename": row["filename"],
+            "file_type": row["file_type"],
+            "chunk_index": row["chunk_index"],
+            "text": row["text"],
+            "embedding": row["embedding"],
+            "bm25_score": round(float(row["bm25_score"]), 6),
+            "document_title": row["document_title"],
+            "domain_id": row["domain_id"],
+            "domain_name": row["domain_name"],
+            "domain_slug": row["domain_slug"],
+            "category_id": row["category_id"],
+            "category_name": row["category_name"],
+            "category_slug": row["category_slug"],
+            "project_name": row["project_name"],
+            "document_version": row["document_version"],
+            "document_type": row["document_type"]
+        })
+    return results
+
+
+def search_hybrid_chunks(
+    query: str,
+    query_embedding: List[float],
+    top_k: int = 5,
+    min_score: float = 0.0,
+    vector_weight: float = 1.0,
+    bm25_weight: float = 0.8,
+    rrf_k: int = 60,
+    allowed_document_ids: Optional[List[int]] = None,
+    domain_id: Optional[int] = None,
+    category_id: Optional[int] = None,
+    department_id: Optional[int] = None,
+    project_name: Optional[str] = None,
+    document_type: Optional[str] = None,
+    filename: Optional[str] = None,
+    db_path: Optional[Path] = None,
+    preferred_domain_slug: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Perform Hybrid Search fusing Dense Semantic Vector Retrieval + Sparse BM25 Keyword Search.
+    Uses Reciprocal Rank Fusion (RRF) to merge ranks fairly and resiliently.
+    Guarantees strict security filtering and preserves cosine similarity metrics.
+    """
+    if top_k <= 0:
+        raise ValueError("top_k must be greater than zero.")
+
+    if allowed_document_ids is not None and len(allowed_document_ids) == 0:
+        return []
+
+    candidate_k = max(top_k * 3, 20)
+
+    # 1. Fetch dense vector results
+    vector_results = search_similar_chunks(
+        query_embedding=query_embedding,
+        top_k=candidate_k,
+        min_score=0.0,
+        allowed_document_ids=allowed_document_ids,
+        domain_id=domain_id,
+        category_id=category_id,
+        department_id=department_id,
+        project_name=project_name,
+        document_type=document_type,
+        filename=filename,
+        db_path=db_path
+    )
+
+    # 2. Fetch BM25 keyword results
+    bm25_results = search_bm25_chunks(
+        query=query,
+        top_k=candidate_k,
+        allowed_document_ids=allowed_document_ids,
+        domain_id=domain_id,
+        category_id=category_id,
+        department_id=department_id,
+        project_name=project_name,
+        document_type=document_type,
+        filename=filename,
+        db_path=db_path
+    )
+
+    # 3. Reciprocal Rank Fusion
+    chunk_map: Dict[int, Dict[str, Any]] = {}
+    rrf_scores: Dict[int, float] = {}
+
+    for rank_idx, item in enumerate(vector_results, start=1):
+        cid = item["chunk_id"]
+        item_copy = dict(item)
+        item_copy["vector_rank"] = rank_idx
+        chunk_map[cid] = item_copy
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (vector_weight / (rrf_k + rank_idx))
+
+    db_key = _get_db_cache_key(db_path)
+    query_unit = _to_unit_tuple(query_embedding)
+    with _VECTOR_CACHE_LOCK:
+        cached_map = _NORMALIZED_VECTOR_CACHE.get(db_key, {})
+
+    for rank_idx, item in enumerate(bm25_results, start=1):
+        cid = item["chunk_id"]
+        if cid not in chunk_map:
+            sim_score = 0.0
+            unit_vec = cached_map.get(cid)
+            if unit_vec is not None and query_unit is not None and len(unit_vec) == len(query_unit):
+                sim_score = sum(map(mul, query_unit, unit_vec))
+            else:
+                raw_emb = item.get("embedding")
+                if raw_emb:
+                    try:
+                        stored_emb = json.loads(raw_emb) if isinstance(raw_emb, str) else raw_emb
+                        if isinstance(stored_emb, list) and len(stored_emb) == len(query_embedding):
+                            sim_score = calculate_cosine_similarity(query_embedding, stored_emb)
+                    except Exception:
+                        pass
+            item_copy = dict(item)
+            item_copy["similarity"] = round(sim_score, 6)
+            chunk_map[cid] = item_copy
+
+        chunk_map[cid]["bm25_rank"] = rank_idx
+        chunk_map[cid]["bm25_score"] = item.get("bm25_score")
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (bm25_weight / (rrf_k + rank_idx))
+
+    pref_slug = preferred_domain_slug.strip().lower() if preferred_domain_slug and domain_id is None else None
+
+    for cid, item in chunk_map.items():
+        item.pop("embedding", None)
+        boost = 0.006 if (pref_slug and str(item.get("domain_slug") or "").lower() == pref_slug) else 0.0
+        item["rrf_score"] = round(rrf_scores[cid] + boost, 6)
+        has_v = "vector_rank" in item
+        has_b = "bm25_rank" in item
+        item["retrieval_method"] = "hybrid" if (has_v and has_b) else ("vector" if has_v else "bm25")
+
+    final_candidates = list(chunk_map.values())
+
+    # Apply min_score threshold if specified
+    if min_score > 0.0:
+        final_candidates = [
+            c for c in final_candidates
+            if c.get("similarity", 0.0) >= min_score or (c.get("bm25_rank", 999) <= 2 and c.get("similarity", 0.0) >= min_score * 0.6)
+        ]
+
+    # Rank primarily by rrf_score descending, tie-break by similarity
+    final_candidates.sort(key=lambda x: (x["rrf_score"], x.get("similarity", 0.0)), reverse=True)
+    return final_candidates[:top_k]
 
 
 def get_database_stats(db_path: Optional[Path] = None) -> Dict[str, Any]:

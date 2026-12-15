@@ -9,16 +9,24 @@ export default defineConfig({
     tailwindcss(),
   ],
   server: {
-    port: 5173,
+    host: 'localhost',
+    port: 5175,
+    strictPort: true,
     proxy: {
       '/auth': 'http://127.0.0.1:8001',
-      '/rag': 'http://127.0.0.1:8001',
+      '/rag': {
+        target: 'http://127.0.0.1:8001',
+        changeOrigin: true,
+        timeout: 600000,
+      },
       '/documents': 'http://127.0.0.1:8001',
       '/knowledge': 'http://127.0.0.1:8001',
       '/health': 'http://127.0.0.1:8001',
       '/chat': 'http://127.0.0.1:8001',
       '/company': 'http://127.0.0.1:8001',
       '/audit': 'http://127.0.0.1:8001',
+      '/export': 'http://127.0.0.1:8001',
+      '/api': 'http://127.0.0.1:8001',
     },
   },
 })

@@ -18,7 +18,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectView,
   onOpenLogin,
 }) => {
-  const { user, isAuthenticated, logout, isAdmin } = useAuth();
+  const { user, isAuthenticated, logout } = useAuth();
   const { sessions, activeSessionId, createNewChat, selectSession, deleteSession } = useChat();
 
   return (
@@ -91,24 +91,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {!isCollapsed && <span>Assistant</span>}
         </button>
 
-        {isAdmin && (
-          <button
-            onClick={() => onSelectView('admin')}
-            className={`w-full h-[42px] rounded-[8px] flex items-center gap-3 text-[14.5px] font-normal transition-colors ${
-              activeView === 'admin'
-                ? 'bg-[#2A2A2A] text-[#FFFFFF]'
-                : 'text-[#B5B5B5] hover:bg-[#232323] hover:text-[#FFFFFF]'
-            } ${isCollapsed ? 'justify-center px-0' : 'px-3.5'}`}
-            title="Knowledge Base Administration"
-          >
-            <Database
-              size={19}
-              weight={activeView === 'admin' ? 'fill' : 'regular'}
-              className={activeView === 'admin' ? 'text-[#F5A623]' : 'text-[#9A9A9A]'}
-            />
-            {!isCollapsed && <span>Knowledge Base</span>}
-          </button>
-        )}
+        <button
+          onClick={() => onSelectView('admin')}
+          className={`w-full h-[42px] rounded-[8px] flex items-center gap-3 text-[14.5px] font-normal transition-colors ${
+            activeView === 'admin'
+              ? 'bg-[#2A2A2A] text-[#FFFFFF]'
+              : 'text-[#B5B5B5] hover:bg-[#232323] hover:text-[#FFFFFF]'
+          } ${isCollapsed ? 'justify-center px-0' : 'px-3.5'}`}
+          title="Browse Knowledge Base & Documents"
+        >
+          <Database
+            size={19}
+            weight={activeView === 'admin' ? 'fill' : 'regular'}
+            className={activeView === 'admin' ? 'text-[#F5A623]' : 'text-[#9A9A9A]'}
+          />
+          {!isCollapsed && <span>Knowledge Base</span>}
+        </button>
       </div>
 
       {/* Divider */}

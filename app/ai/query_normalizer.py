@@ -19,6 +19,22 @@ SYNONYM_MAPPINGS = [
     (r"\blighting plan\b", "architectural lighting design"),
     (r"\bprocurement rules\b", "procurement SOP vendor management"),
     (r"\b(9|nine)[-\s]?questions?(?:[-\s]?spine)?\b", "9-Question Spine (Why, What, How, How Much, Who, When, Where, Prove It, After)"),
+    # Engineering Cluster Acronyms (Sankalit Specifications)
+    (r"\bhci\b", "Hyper-Converged Infrastructure HCI"),
+    (r"\bacn\b", "ICT Active Networking ACN"),
+    (r"\bdcr\b", "Data Centre Infrastructure DCR"),
+    (r"\baorm\b", "Airport Operations Resource Management AORM"),
+    (r"\baodb\b", "Airport Operations Database AODB"),
+    (r"\bbhs\b", "Baggage Handling System BHS"),
+    (r"\b(bms|ibms)\b", "Integrated Building Management System BMS IBMS"),
+    (r"\b(cctv|vss)\b", "CCTV Video Surveillance System VSS"),
+    (r"\bdas\b", "Distributed Antenna System DAS"),
+    (r"\beca\b", "Enterprise Commercial Applications ECA"),
+    (r"\bein\b", "Energy Environmental Information Network EIN"),
+    (r"\bemg\b", "Emergency Crash Alarm System EMG"),
+    (r"\b(fids|bids)\b", "Flight and Baggage Information Display Systems FIDS BIDS"),
+    (r"\bmra\b", "Meeting Room Audio-Visual MRA"),
+    (r"\b(acs|acg)\b", "Access Control and Boundary Gates ACS ACG"),
 ]
 
 

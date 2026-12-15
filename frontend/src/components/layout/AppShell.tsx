@@ -4,6 +4,7 @@ import { KnowledgeAdmin } from '../admin/KnowledgeAdmin';
 import { LoginModal } from '../auth/LoginModal';
 import { ChatThread } from '../chat/ChatThread';
 import { MessageComposer } from '../chat/MessageComposer';
+import { SourceInspectorDrawer } from '../chat/SourceInspectorDrawer';
 import { ChatHeader } from './ChatHeader';
 import { Sidebar } from './Sidebar';
 
@@ -18,7 +19,7 @@ export const AppShell: React.FC = () => {
   const [isLoginOpen, setIsLoginOpen] = useState(false);
   const [activeView, setActiveView] = useState<'chat' | 'admin'>('chat');
 
-  const { sendMessage, isGenerating } = useChat();
+  const { sendMessage, isGenerating, activeCitation, closeCitation } = useChat();
 
   const handleSelectPrompt = (prompt: string) => {
     sendMessage(prompt);
@@ -85,6 +86,15 @@ export const AppShell: React.FC = () => {
 
       {/* Authentication Modal */}
       <LoginModal isOpen={isLoginOpen} onClose={() => setIsLoginOpen(false)} />
+
+      {/* Raw Source Inspector Slide-out Drawer */}
+      {activeCitation && (
+        <SourceInspectorDrawer
+          citation={activeCitation}
+          onClose={closeCitation}
+          onQueryExcerpt={sendMessage}
+        />
+      )}
     </div>
   );
 };

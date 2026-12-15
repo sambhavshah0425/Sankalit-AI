@@ -1,5 +1,5 @@
 import { apiClient, getStoredToken, clearStoredTokens } from './client';
-import type { RAGQueryResponse } from '../types/chat';
+import type { KnowledgeDomain, RAGQueryResponse } from '../types/chat';
 import type { HealthStatus, RAGStats } from '../types/document';
 
 export interface StreamCallbacks {
@@ -8,6 +8,8 @@ export interface StreamCallbacks {
     detected_domain?: string;
     classification?: string;
     retrieval_status?: 'success' | 'insufficient_context' | 'error' | 'generating';
+    model?: string;
+    model_tier?: 'fast' | 'deep';
   }) => void;
   onDelta?: (delta: string) => void;
   onDone?: (data?: any) => void;
@@ -19,11 +21,46 @@ export interface ChatHistoryPayload {
   content: string;
 }
 
+export async function fetchKnowledgeDomains(): Promise<KnowledgeDomain[]> {
+  try {
+    const res = await apiClient<{ domains: KnowledgeDomain[]; total: number }>('/knowledge/domains', {
+      method: 'GET',
+    });
+    return res.domains || [];
+  } catch (err) {
+    console.error('Failed to fetch knowledge domains', err);
+    return [];
+  }
+}
+
+export async function fetchModelTiers(): Promise<{ models: any[]; default: string }> {
+  try {
+    return await apiClient<{ models: any[]; default: string }>('/rag/models', {
+      method: 'GET',
+    });
+  } catch (err) {
+    console.error('Failed to fetch model tiers', err);
+    return {
+      models: [
+        { id: 'fast', name: 'Fast (1.7B)', tag: 'qwen3:1.7b', speed: 'Fast (~16 t/s)' },
+        { id: 'deep', name: 'Deep Reasoning (3B)', tag: 'qwen2.5:3b', speed: 'Moderate (~9 t/s)' },
+      ],
+      default: 'fast',
+    };
+  }
+}
+
 export async function askKnowledgeBase(
   query: string,
   history?: ChatHistoryPayload[],
-  top_k = 3,
-  min_score = 0.25
+  top_k = 5,
+  min_score = 0.25,
+  response_mode?: string,
+  domain_slug?: string,
+  domain_id?: number,
+  model_tier?: string,
+  reference_content?: string,
+  reference_sources?: any[]
 ): Promise<RAGQueryResponse> {
   return apiClient<RAGQueryResponse>('/rag/query', {
     method: 'POST',
@@ -33,6 +70,12 @@ export async function askKnowledgeBase(
       top_k,
       min_score,
       detailed: true, // Request citation metadata for UI drawer
+      response_mode,
+      domain_slug: domain_slug || undefined,
+      domain_id: domain_id || undefined,
+      model_tier: model_tier || undefined,
+      reference_content: reference_content || undefined,
+      reference_sources: reference_sources && reference_sources.length > 0 ? reference_sources : undefined,
     }),
   });
 }
@@ -41,8 +84,14 @@ export async function askKnowledgeBaseStream(
   query: string,
   callbacks: StreamCallbacks,
   history?: ChatHistoryPayload[],
-  top_k = 3,
-  min_score = 0.25
+  top_k = 5,
+  min_score = 0.25,
+  response_mode?: string,
+  domain_slug?: string,
+  domain_id?: number,
+  model_tier?: string,
+  reference_content?: string,
+  reference_sources?: any[]
 ): Promise<void> {
   const token = getStoredToken();
   const response = await fetch('/rag/query/stream', {
@@ -57,6 +106,12 @@ export async function askKnowledgeBaseStream(
       top_k,
       min_score,
       detailed: true,
+      response_mode,
+      domain_slug: domain_slug || undefined,
+      domain_id: domain_id || undefined,
+      model_tier: model_tier || undefined,
+      reference_content: reference_content || undefined,
+      reference_sources: reference_sources && reference_sources.length > 0 ? reference_sources : undefined,
     }),
   });
 

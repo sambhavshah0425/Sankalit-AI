@@ -15,6 +15,49 @@ CLASS_OPERATIONS = "OPERATIONS"
 CLASS_GENERAL_PROFESSIONAL = "GENERAL_PROFESSIONAL"
 CLASS_GENERAL_KNOWLEDGE = "GENERAL_KNOWLEDGE"
 CLASS_AMBIGUOUS = "AMBIGUOUS"
+CLASS_CONVERSATIONAL = "CONVERSATIONAL"
+
+# Conversational sub-types
+CONV_GREETING = "GREETING"
+CONV_IDENTITY = "IDENTITY"
+CONV_GRATITUDE = "GRATITUDE"
+CONV_FAREWELL = "FAREWELL"
+CONV_SMALLTALK = "SMALLTALK"
+CONV_META_CHAT = "META_CHAT"
+
+CONVERSATIONAL_PATTERNS = {
+    CONV_GREETING: [
+        r"^(?:hi|hello|hey|hiya|howdy|namaste|greetings)(?:\s+(?:there|team|bot|sankalit|all|everyone))?[!.]*$",
+        r"^(?:good\s+(?:morning|afternoon|evening|day))(?:\s+(?:team|all|sankalit))?[!.]*$",
+        r"^(?:how\s+are\s+you|how's\s+it\s+going|how\s+are\s+things|how\s+do\s+you\s+do)[?.!]*$",
+    ],
+    CONV_IDENTITY: [
+        r"^(?:who\s+are\s+you|what\s+are\s+you|what\s+is\s+sankalit\s+intelligence)[?.!]*$",
+        r"^(?:what\s+can\s+you\s+do|what\s+can\s+you\s+help\s+(?:me\s+)?with|how\s+can\s+you\s+help)[?.!]*$",
+        r"^(?:tell\s+me\s+about\s+yourself|introduce\s+yourself|what\s+is\s+your\s+role)[?.!]*$",
+        r"^(?:help|help\s+me|can\s+you\s+help\s+me|what\s+is\s+this)[?.!]*$",
+    ],
+    CONV_GRATITUDE: [
+        r"^(?:thank\s+you|thanks|thx|thank\s+u|many\s+thanks|appreciate\s+it)(?:\s+(?:very\s+much|a\s+lot|so\s+much|team|sankalit))?[!.]*$",
+        r"^(?:great|awesome|perfect|got\s+it|understood|noted|okay|ok|cool|nice|clear|well\s+done|sounds\s+good)[!.]*$",
+    ],
+    CONV_FAREWELL: [
+        r"^(?:bye|goodbye|see\s+you|see\s+ya|catch\s+you\s+later|have\s+a\s+good\s+day|take\s+care)[!.]*$",
+    ],
+    CONV_SMALLTALK: [
+        r"^(?:what's\s+up|wassup|sup|how's\s+life|tell\s+me\s+something\s+cool)[?.!]*$",
+    ],
+    CONV_META_CHAT: [
+        r"\b(?:are\s+you|r\s+u)\s+(?:\d+%?\s*)?(?:accurate|sure|certain|right|correct|real|human|a\s+bot|an\s+ai|guessing|lying|hallucinating)\b",
+        r"\bhow\s+(?:accurate|reliable|smart|good|sure)\s+are\s+you\b",
+        r"\b(?:do\s+you|can\s+you)\s+(?:make\s+mistakes|hallucinate|verify|talk\s+normally|chat\s+normally|speak\s+normally|understand\s+me)\b",
+        r"\b(?:can\s+we|let's)\s+(?:just\s+)?(?:talk|chat)\b",
+        r"\b(?:can\s+i|should\s+i)\s+trust\s+(?:you|your\s+answers?|this)\b",
+        r"\b(?:why\s+did\s+you|you\s+just|you\s+keep)\s+(?:repeat|say\s+the\s+same|give\s+the\s+same|say\s+that)\b",
+        r"\b(?:who\s+(?:made|built|created|trained)\s+you|what\s+model\s+are\s+you)\b",
+        r"\b(?:are\s+you\s+(?:guessing|serious|kidding|joking))\b",
+    ],
+}
 
 # Domain Keyword Maps
 DOMAIN_PATTERNS = {
@@ -103,6 +146,20 @@ def classify_query(query: str) -> Dict[str, Any]:
         }
 
     lower = clean.lower()
+
+    # 0. Check for basic human conversation (greetings, identity, gratitude, smalltalk, meta-AI chat)
+    for subtype, patterns in CONVERSATIONAL_PATTERNS.items():
+        for pat in patterns:
+            if re.search(pat, lower):
+                return {
+                    "classification": CLASS_CONVERSATIONAL,
+                    "conversational_subtype": subtype,
+                    "use_llm": subtype == CONV_META_CHAT,
+                    "domain_slug": None,
+                    "confidence": 0.98,
+                    "is_company_relevant": subtype != CONV_META_CHAT,
+                    "explanation": f"Query recognized as conversational interaction ({subtype})."
+                }
 
     # 1. Check for general knowledge trivia
     for pat in GENERAL_KNOWLEDGE_PATTERNS:
@@ -202,8 +259,23 @@ def classify_query(query: str) -> Dict[str, Any]:
             "explanation": "Query explicitly relates to Sankalit organization and profile."
         }
 
-    # 4. Check length / ambiguity
+    # 4. Check conversational/everyday talk without domain terms vs short ambiguous queries
     words = lower.split()
+    has_conversational_address = bool(
+        re.search(r"^(?:hi|hello|hey|okay|ok|well|so|btw|wait|sorry|actually|honestly)\b", lower)
+        or re.search(r"\b(?:you|your|yours|yourself)\b", lower)
+    )
+    if has_conversational_address and not matched_domains and len(words) <= 14:
+        return {
+            "classification": CLASS_CONVERSATIONAL,
+            "conversational_subtype": CONV_META_CHAT,
+            "use_llm": True,
+            "domain_slug": None,
+            "confidence": 0.85,
+            "is_company_relevant": False,
+            "explanation": "Normal conversational turn without company-domain keywords."
+        }
+
     if len(words) <= 2:
         return {
             "classification": CLASS_AMBIGUOUS,

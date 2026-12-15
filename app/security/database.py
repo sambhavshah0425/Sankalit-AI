@@ -429,6 +429,41 @@ def migrate_database_schema(db_path: Optional[Path] = None) -> None:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_type ON documents(document_type)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_class_status ON documents(classification_status)")
 
+        # Step 15b: Persistent Conversation Sessions & Messages (User-Scoped)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_updated ON chat_sessions(user_id, updated_at DESC)")
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                seq_order INTEGER NOT NULL DEFAULT 0,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                sources_json TEXT,
+                grounding_json TEXT,
+                detected_domain TEXT,
+                retrieval_status TEXT,
+                model TEXT,
+                model_tier TEXT,
+                is_error INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, seq_order ASC)")
+
         # Step 16: Seed Departments
         for name, code, desc in INITIAL_DEPARTMENTS:
             conn.execute(
